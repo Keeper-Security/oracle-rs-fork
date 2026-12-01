@@ -196,6 +196,37 @@ mod query_tests {
 
     #[tokio::test]
     #[ignore = "requires Oracle database"]
+    async fn test_fetch_more_preserves_large_rows_across_packets() {
+        let conn = connect().await.expect("Failed to connect");
+        let mut batch = conn.query(
+            "SELECT RPAD(TO_CHAR(LEVEL, 'FM000'), 4000, 'x') FROM DUAL CONNECT BY LEVEL <= 120 ORDER BY LEVEL",
+            &[]
+        ).await.expect("Query failed");
+        assert!(batch.has_more_rows, "expected another batch after initial prefetch");
+
+        let padding = "x".repeat(3997);
+        let mut next_id = 1;
+        loop {
+            for row in &batch.rows {
+                let text = row.get_string(0).expect("Expected a string");
+                assert!(
+                    text.strip_prefix(&format!("{next_id:03}")) == Some(padding.as_str()),
+                    "Unexpected VARCHAR2 data for row {next_id}"
+                );
+                next_id += 1;
+            }
+            if !batch.has_more_rows {
+                break;
+            }
+            assert!(!batch.rows.is_empty(), "Nonterminal batch did not yield any rows");
+            batch = conn.fetch_more(&batch, 100).await.expect("Fetch failed");
+        }
+        assert_eq!(next_id, 121);
+        conn.close().await.expect("Failed to close");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Oracle database"]
     async fn test_query_departments_table() {
         let conn = connect().await.expect("Failed to connect");
 
@@ -2025,6 +2056,48 @@ mod scrollable_cursor_tests {
         conn.close_cursor(&mut cursor).await.expect("Failed to close cursor");
         conn.close().await.expect("Failed to close");
     }
+
+    /// `at_end` is set only once a scroll moves past the last row, as
+    /// python-oracledb treats an empty scroll result (`_post_process_scroll`).
+    /// It used to be true after every scroll.
+    #[tokio::test]
+    #[ignore = "requires Oracle database"]
+    async fn test_scrollable_cursor_at_end_only_past_the_last_row() {
+        let conn = connect().await.expect("Failed to connect");
+        conn.execute(
+            "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE scroll_at_end_test (id NUMBER)'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF; END;",
+            &[]
+        ).await.expect("Failed to create table");
+        conn.execute("DELETE FROM scroll_at_end_test", &[]).await.ok();
+        for i in 1..=3 {
+            conn.execute("INSERT INTO scroll_at_end_test (id) VALUES (:1)", &[(i as i64).into()])
+                .await.expect("Failed to insert");
+        }
+        conn.commit().await.expect("Failed to commit");
+
+        let mut cursor = conn.open_scrollable_cursor("SELECT id FROM scroll_at_end_test ORDER BY id")
+            .await.expect("Failed to open cursor");
+        // (orientation, offset, rows expected, at_end expected)
+        let steps = [
+            (FetchOrientation::First, 0, 1, false),
+            (FetchOrientation::Next, 0, 1, false),
+            (FetchOrientation::Next, 0, 1, false), // row 3, the last
+            (FetchOrientation::Next, 0, 0, true),  // past the end
+            (FetchOrientation::Last, 0, 1, false),
+            (FetchOrientation::Absolute, 2, 1, false),
+            (FetchOrientation::Absolute, 9, 0, true),
+        ];
+        for (orientation, offset, rows, at_end) in steps {
+            let result = conn.scroll(&mut cursor, orientation, offset).await
+                .unwrap_or_else(|e| panic!("{orientation:?} {offset}: {e}"));
+            assert_eq!(result.rows.len(), rows, "{orientation:?} {offset}");
+            assert_eq!(result.at_end, at_end, "{orientation:?} {offset}");
+        }
+
+        conn.close_cursor(&mut cursor).await.expect("Failed to close cursor");
+        conn.execute("DROP TABLE scroll_at_end_test", &[]).await.ok();
+        conn.close().await.expect("Failed to close");
+    }
 }
 
 mod lob_bind_tests {
@@ -2219,8 +2292,12 @@ mod lob_bind_tests {
         conn.close().await.expect("Failed to close");
     }
 
-    /// Test that binding temp LOB to INSERT fails gracefully
-    /// This is a known limitation - use EMPTY_CLOB() workaround instead
+    /// Binding a temp LOB to an INSERT works and keeps the session.
+    ///
+    /// This used to assert that the INSERT dropped the connection, as a "known
+    /// limitation". It shared `temp_lob_test` with a test that creates it with
+    /// other columns, so the INSERT hit ORA-00904, and the 2-byte marker
+    /// length on a large-SDU session turned that error into a dropped connection.
     #[tokio::test]
     #[ignore = "requires Oracle database"]
     async fn test_temp_lob_insert() {
@@ -2230,12 +2307,12 @@ mod lob_bind_tests {
 
         // Create test table with CLOB column
         conn.execute(
-            "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE temp_lob_test (id NUMBER, content CLOB)'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF; END;",
+            "BEGIN EXECUTE IMMEDIATE 'CREATE TABLE temp_lob_insert_test (id NUMBER, content CLOB)'; EXCEPTION WHEN OTHERS THEN IF SQLCODE != -955 THEN RAISE; END IF; END;",
             &[]
         ).await.expect("Failed to create table");
 
         // Clean up existing data
-        conn.execute("DELETE FROM temp_lob_test WHERE id >= 100", &[]).await.ok();
+        conn.execute("DELETE FROM temp_lob_insert_test WHERE id >= 100", &[]).await.ok();
 
         // Create a temporary CLOB
         let locator = conn.create_temp_lob(OracleType::Clob)
@@ -2269,29 +2346,18 @@ mod lob_bind_tests {
         ).await.expect("PL/SQL read with temp CLOB bind failed");
         println!("PL/SQL read succeeded!");
 
-        // Try PL/SQL INSERT with temp LOB - this is expected to fail
-        // This is a known limitation: binding temp LOBs to INSERT doesn't work
-        println!("Attempting PL/SQL INSERT with temp LOB bind (expected to fail)...");
-        let insert_result = conn.execute(
-            "BEGIN INSERT INTO temp_lob_test (id, content) VALUES (100, :1); END;",
+        conn.execute(
+            "BEGIN INSERT INTO temp_lob_insert_test (id, content) VALUES (100, :1); END;",
             &[Value::Lob(LobValue::Locator(locator))]
-        ).await;
+        ).await.expect("PL/SQL INSERT with temp CLOB bind failed");
 
-        // Verify it fails with expected error
-        assert!(insert_result.is_err(), "Temp LOB INSERT should fail");
-        let err_msg = insert_result.err().unwrap().to_string();
-        assert!(
-            err_msg.contains("rejected") || err_msg.contains("closed"),
-            "Error should mention connection rejection: {}",
-            err_msg
-        );
-        println!("Confirmed: temp LOB INSERT fails as expected");
+        let stored = conn.query(
+            "SELECT DBMS_LOB.GETLENGTH(content) FROM temp_lob_insert_test WHERE id = 100",
+            &[]
+        ).await.expect("Failed to read back the inserted CLOB");
+        assert_eq!(stored.rows[0].get_string(0), Some(test_content.len().to_string().as_str()));
 
-        // Note: For actual LOB inserts, use EMPTY_CLOB() workaround (see lob_workaround_tests)
-
-        // Need to reconnect since temp LOB insert closes connection
-        let conn = connect().await.expect("Failed to reconnect");
-        conn.execute("DELETE FROM temp_lob_test", &[]).await.ok();
+        conn.execute("DELETE FROM temp_lob_insert_test", &[]).await.ok();
         conn.commit().await.ok();
         conn.close().await.expect("Failed to close");
     }
