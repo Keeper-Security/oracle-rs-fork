@@ -124,7 +124,9 @@ pub struct ScrollResult {
     pub position: i64,
     /// Whether the cursor hit the beginning
     pub at_beginning: bool,
-    /// Whether the cursor hit the end
+    /// Whether the scroll moved past the last row: no row came back and the
+    /// server reported no more data (ORA-01403). A scroll that returns the
+    /// last row (`Last`, or `Next` onto it) is not at the end yet.
     pub at_end: bool,
 }
 
