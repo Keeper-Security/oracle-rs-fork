@@ -58,13 +58,9 @@ mod query_result_tests {
             Row::new(vec![Value::Integer(2), Value::String("Bob".to_string())]),
         ];
 
-        let result = QueryResult {
-            columns,
-            rows,
-            rows_affected: 0,
-            has_more_rows: false,
-            cursor_id: 1,
-        };
+        let mut result = QueryResult::empty();
+        result.columns = columns;
+        result.rows = rows;
 
         assert!(!result.is_empty());
         assert_eq!(result.column_count(), 2);
@@ -80,13 +76,8 @@ mod query_result_tests {
             ColumnInfo::new("EMAIL", OracleType::Varchar),
         ];
 
-        let result = QueryResult {
-            columns,
-            rows: vec![],
-            rows_affected: 0,
-            has_more_rows: false,
-            cursor_id: 0,
-        };
+        let mut result = QueryResult::empty();
+        result.columns = columns;
 
         // Case-insensitive lookup
         assert!(result.column_by_name("ID").is_some());
@@ -107,13 +98,8 @@ mod query_result_tests {
             Row::new(vec![Value::Integer(3)]),
         ];
 
-        let result = QueryResult {
-            columns: vec![],
-            rows,
-            rows_affected: 0,
-            has_more_rows: false,
-            cursor_id: 0,
-        };
+        let mut result = QueryResult::empty();
+        result.rows = rows;
 
         // Test iter()
         let collected: Vec<_> = result.iter().collect();

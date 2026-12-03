@@ -229,13 +229,7 @@ impl<'a> ExecuteMessage<'a> {
         // Data flags (2 bytes)
         buf.write_u16_be(0)?;
 
-        match self.function_code {
-            FunctionCode::Execute => self.write_execute_message(&mut buf, caps)?,
-            FunctionCode::Reexecute | FunctionCode::ReexecuteAndFetch => {
-                self.write_reexecute_message(&mut buf, caps)?
-            }
-            _ => unreachable!(),
-        }
+        self.write_message(&mut buf, caps)?;
 
         // Build packet with header
         let payload = buf.freeze();
@@ -258,6 +252,16 @@ impl<'a> ExecuteMessage<'a> {
         packet.extend_from_slice(&payload);
 
         Ok(packet.freeze())
+    }
+
+    pub(crate) fn write_message(&self, buf: &mut WriteBuffer, caps: &Capabilities) -> Result<()> {
+        match self.function_code {
+            FunctionCode::Execute => self.write_execute_message(buf, caps),
+            FunctionCode::Reexecute | FunctionCode::ReexecuteAndFetch => {
+                self.write_reexecute_message(buf, caps)
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// Write a full execute message
@@ -937,17 +941,15 @@ impl<'a> ExecuteMessage<'a> {
                 buf.write_bytes(&vector_bytes)?;
             }
             Value::Cursor(cursor) => {
-                // Write cursor parameter (REF CURSOR)
-                // Per Python base.pyx:1459-1470:
-                // - If cursor_id is 0: write [1, 0] for new cursor
-                // - If cursor_id is non-zero: write ub4(1) + ub4(cursor_id) for existing cursor
                 let cursor_id = cursor.cursor_id();
                 if cursor_id == 0 {
                     buf.write_u8(1)?;
                     buf.write_u8(0)?;
                 } else {
-                    buf.write_ub4(1)?;
-                    buf.write_ub4(cursor_id as u32)?;
+                    // Oracle XE uses this length to read the cursor ID's payload.
+                    let id_len = if cursor_id <= u16::from(u8::MAX) { 1 } else { 2 };
+                    buf.write_ub4(id_len)?;
+                    buf.write_ub2(cursor_id)?;
                 }
             }
             Value::Collection(collection) => {

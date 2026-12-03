@@ -294,7 +294,7 @@ impl Config {
 
     /// Set the statement cache size.
     ///
-    /// Statement caching improves performance by reusing parsed SQL statements.
+    /// Reuses client-side SQL preparation, not server cursors.
     /// Set to 0 to disable caching.
     ///
     /// Default is 20 (matches python-oracledb default).
