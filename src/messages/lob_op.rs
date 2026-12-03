@@ -282,7 +282,7 @@ impl<'a> LobOpMessage<'a> {
     }
 
     /// Write the LOB operation message to the buffer
-    fn write_message(&self, buf: &mut WriteBuffer, caps: &Capabilities) -> Result<()> {
+    pub(crate) fn write_message(&self, buf: &mut WriteBuffer, caps: &Capabilities) -> Result<()> {
         // Function code header
         buf.write_u8(MessageType::Function as u8)?;
         buf.write_u8(FunctionCode::LobOp as u8)?;

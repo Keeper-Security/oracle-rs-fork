@@ -382,6 +382,10 @@ impl Row {
         &self.values
     }
 
+    pub(crate) fn values_mut(&mut self) -> &mut [Value] {
+        &mut self.values
+    }
+
     /// Consume the row and return the values
     pub fn into_values(self) -> Vec<Value> {
         self.values

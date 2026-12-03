@@ -3,6 +3,9 @@
 //! This module provides types for working with REF CURSOR (SYS_REFCURSOR)
 //! values returned from PL/SQL procedures and functions.
 
+use std::sync::Arc;
+
+use crate::cursor::CursorLease;
 use crate::statement::ColumnInfo;
 
 /// A REF CURSOR value returned from Oracle PL/SQL
@@ -32,6 +35,7 @@ use crate::statement::ColumnInfo;
 pub struct RefCursor {
     /// The server-side cursor ID
     pub(crate) cursor_id: u16,
+    pub(crate) cursor_lease: Option<Arc<CursorLease>>,
     /// Column metadata for the cursor's result set
     pub(crate) columns: Vec<ColumnInfo>,
     /// Whether this cursor has been fetched
@@ -43,6 +47,7 @@ impl RefCursor {
     pub(crate) fn new(cursor_id: u16, columns: Vec<ColumnInfo>) -> Self {
         Self {
             cursor_id,
+            cursor_lease: None,
             columns,
             fetched: false,
         }
