@@ -60,25 +60,7 @@ impl FetchMessage {
     ) -> Result<Bytes> {
         let mut buf = WriteBuffer::new();
 
-        // Write message header
-        buf.write_u8(MessageType::Function as u8)?;
-        buf.write_u8(FunctionCode::Fetch as u8)?;
-        buf.write_u8(seq_num)?;
-
-        // Token number (required for TTC field version >= 18, i.e. Oracle 23ai)
-        if caps.ttc_field_version >= 18 {
-            buf.write_ub8(0)?;
-        }
-
-        // Write fetch body
-        buf.write_ub4(self.cursor_id as u32)?;
-        buf.write_ub4(self.num_rows)?;
-
-        // Write scrollable cursor fields if present
-        if let Some(orientation) = self.orientation {
-            buf.write_ub4(orientation as u32)?; // Fetch orientation
-            buf.write_ub4(self.offset as u32)?; // Fetch position (for absolute/relative)
-        }
+        self.write_message(&mut buf, caps, seq_num)?;
 
         // Build packet with header. The length covers the 2 data-flag bytes
         // too; leaving them out made the server read the last 2 bytes as the
@@ -106,6 +88,28 @@ impl FetchMessage {
         packet.extend_from_slice(&payload);
 
         Ok(packet.freeze())
+    }
+
+    pub(crate) fn write_message(
+        &self,
+        buf: &mut WriteBuffer,
+        caps: &Capabilities,
+        seq_num: u8,
+    ) -> Result<()> {
+        buf.write_u8(MessageType::Function as u8)?;
+        buf.write_u8(FunctionCode::Fetch as u8)?;
+        buf.write_u8(seq_num)?;
+        if caps.ttc_field_version >= 18 {
+            buf.write_ub8(0)?;
+        }
+
+        buf.write_ub4(self.cursor_id as u32)?;
+        buf.write_ub4(self.num_rows)?;
+        if let Some(orientation) = self.orientation {
+            buf.write_ub4(orientation as u32)?;
+            buf.write_ub4(self.offset as u32)?;
+        }
+        Ok(())
     }
 
     /// Get the cursor ID

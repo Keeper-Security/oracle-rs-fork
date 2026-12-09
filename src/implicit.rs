@@ -34,14 +34,19 @@
 //! }
 //! ```
 
+use std::sync::Arc;
+
+use crate::cursor::CursorLease;
 use crate::row::Row;
 use crate::statement::ColumnInfo;
 
 /// An implicit result set returned from a PL/SQL procedure
+/// Use [`ImplicitResult::new`] or [`ImplicitResult::empty`] to create one locally.
 #[derive(Debug, Clone)]
 pub struct ImplicitResult {
     /// Cursor ID for this result set
     pub cursor_id: u16,
+    pub(crate) cursor_lease: Option<Arc<CursorLease>>,
     /// Column metadata
     pub columns: Vec<ColumnInfo>,
     /// Rows from this result set
@@ -55,6 +60,7 @@ impl ImplicitResult {
     pub fn new(cursor_id: u16, columns: Vec<ColumnInfo>, rows: Vec<Row>) -> Self {
         Self {
             cursor_id,
+            cursor_lease: None,
             columns,
             rows,
             has_more_rows: false,
@@ -63,12 +69,7 @@ impl ImplicitResult {
 
     /// Create an empty implicit result
     pub fn empty() -> Self {
-        Self {
-            cursor_id: 0,
-            columns: Vec::new(),
-            rows: Vec::new(),
-            has_more_rows: false,
-        }
+        Self::new(0, Vec::new(), Vec::new())
     }
 
     /// Get the number of columns

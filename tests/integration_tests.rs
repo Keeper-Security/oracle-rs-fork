@@ -3561,6 +3561,82 @@ mod ref_cursor_tests {
         conn.close().await.expect("Failed to close");
     }
 
+    #[tokio::test]
+    #[ignore = "requires Oracle database"]
+    async fn test_in_out_ref_cursor_survives_dropping_the_input() {
+        let conn = connect().await.expect("Failed to connect");
+
+        // Repeat on one session so abandoned cursor IDs would exhaust Oracle XE's quota.
+        for i in 0..400 {
+            let original = tokio::time::timeout(std::time::Duration::from_secs(3), conn.execute_plsql(
+                "BEGIN OPEN :1 FOR SELECT 1 FROM dual; END;",
+                &[BindParam::output_cursor()],
+            )).await.unwrap_or_else(|_| panic!("Opening a REF CURSOR timed out in iteration {i}"))
+                .unwrap_or_else(|err| panic!("Failed to open REF CURSOR in iteration {i}: {err}"));
+            let Value::Cursor(cursor) = &original.out_values[0] else {
+                panic!("Expected REF CURSOR from OPEN");
+            };
+            let id = cursor.cursor_id();
+            let input = cursor.clone();
+            drop(original);
+
+            let returned = tokio::time::timeout(std::time::Duration::from_secs(3), conn.execute_plsql(
+                "DECLARE c SYS_REFCURSOR; BEGIN IF :1 = 1 THEN c := :2; :2 := c; END IF; END;",
+                &[BindParam::input(Value::Integer(1)), BindParam::input_output(Value::Cursor(input), 0)],
+            )).await.unwrap_or_else(|_| panic!("Echoing cursor {id} timed out in iteration {i}"))
+                .unwrap_or_else(|err| panic!("Failed to echo cursor {id} in iteration {i}: {err}"));
+            let Value::Cursor(cursor) = &returned.out_values[0] else {
+                panic!("Expected REF CURSOR from IN OUT bind");
+            };
+            assert_eq!(cursor.cursor_id(), id, "Oracle must echo the bound cursor ID");
+            let rows = tokio::time::timeout(std::time::Duration::from_secs(3), conn.fetch_cursor(cursor))
+                .await.unwrap_or_else(|_| panic!("Fetching echoed cursor {id} timed out in iteration {i}"))
+                .unwrap_or_else(|err| panic!("Failed to fetch echoed cursor {id} in iteration {i}: {err}"));
+            assert_eq!(rows.row_count(), 1);
+            assert_eq!(rows.rows[0].get_string(0), Some("1"));
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), conn.close())
+            .await.expect("Closing the connection timed out").expect("Failed to close");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Oracle database with at least 260 open cursors"]
+    async fn test_in_out_ref_cursor_with_a_two_byte_id() {
+        let conn = connect().await.expect("Failed to connect");
+        let mut held = Vec::with_capacity(257);
+        for _ in 0..257 {
+            held.push(conn.execute_plsql(
+                "BEGIN OPEN :1 FOR SELECT 1 FROM dual; END;",
+                &[BindParam::output_cursor()],
+            ).await.expect("Failed to open REF CURSOR"));
+        }
+
+        let result = held.pop().unwrap();
+        let Some(Value::Cursor(cursor)) = result.get(0) else {
+            panic!("Expected REF CURSOR from OPEN");
+        };
+        let id = cursor.cursor_id();
+        assert!(id > u16::from(u8::MAX), "Expected a two-byte cursor ID, got {id}");
+
+        let returned = tokio::time::timeout(std::time::Duration::from_secs(3), conn.execute_plsql(
+            "DECLARE PROCEDURE keep_open(p IN OUT SYS_REFCURSOR) IS BEGIN NULL; END; BEGIN keep_open(:1); END;",
+            &[BindParam::input_output(Value::Cursor(cursor.clone()), 0)],
+        )).await.unwrap_or_else(|_| panic!("Echoing two-byte cursor ID {id} timed out"))
+            .expect("Failed to echo REF CURSOR");
+        drop(result);
+
+        let Some(Value::Cursor(cursor)) = returned.get(0) else {
+            panic!("Expected REF CURSOR from IN OUT bind");
+        };
+        assert_eq!(cursor.cursor_id(), id, "Oracle must echo the bound cursor ID");
+        let rows = conn.fetch_cursor(cursor).await.expect("Failed to fetch echoed REF CURSOR");
+        assert_eq!(rows.row_count(), 1);
+        assert_eq!(rows.rows[0].get_string(0), Some("1"));
+
+        drop(held);
+        conn.close().await.expect("Failed to close");
+    }
+
     /// Test REF CURSOR with filtering
     #[tokio::test]
     #[ignore = "requires Oracle database"]
@@ -3936,6 +4012,100 @@ mod statement_cache_tests {
         let mut config = get_test_config();
         config = config.stmtcachesize(cache_size);
         Connection::connect_with_config(config).await
+    }
+
+    /// Server cursors this session holds open, leaving out the closed ones
+    /// Oracle keeps in its session cursor cache (`... CACHED` rows, up to
+    /// `session_cached_cursors`, 50 by default). Needs SELECT on v$open_cursor.
+    async fn open_cursor_count(conn: &Connection) -> u64 {
+        let result = conn
+            .query(
+                "SELECT COUNT(*) FROM v$open_cursor \
+                 WHERE sid = SYS_CONTEXT('USERENV', 'SID') AND cursor_type LIKE 'OPEN%'",
+                &[],
+            )
+            .await
+            .expect("reading v$open_cursor (grant SELECT on v_$open_cursor to the test user)");
+        // COUNT(*) comes back as a string, like the other counts in this file.
+        result
+            .first()
+            .and_then(|row| row.get_string(0))
+            .and_then(|count| count.parse().ok())
+            .expect("COUNT(*) row")
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Oracle database"]
+    async fn test_distinct_statements_do_not_exhaust_cursors() {
+        let conn = connect_with_cache(20).await.expect("Failed to connect");
+        let before = open_cursor_count(&conn).await;
+
+        for i in 0..700 {
+            let rows = conn
+                .query(&format!("SELECT {i} FROM DUAL"), &[])
+                .await
+                .unwrap_or_else(|err| panic!("SELECT {i} failed: {err}"));
+            assert_eq!(rows.row_count(), 1, "SELECT {i}");
+        }
+        // "No error" alone passes on a server with open_cursors >= 700. A
+        // leak keeps all 700 cursors open; closing them leaves the count of
+        // open cursors near where it started.
+        let after = open_cursor_count(&conn).await;
+        assert!(
+            after <= before + 20,
+            "open cursors went from {before} to {after}"
+        );
+
+        conn.execute("CREATE TABLE kdb674_cursor_cleanup (id NUMBER)", &[])
+            .await
+            .expect("Failed to create scratch table");
+        let workload = async {
+            for i in 0..700 {
+                conn.execute_dml_sql(
+                    &format!("UPDATE kdb674_cursor_cleanup SET id = {i} WHERE 1 = 0"),
+                    &[],
+                )
+                .await
+                .map_err(|err| format!("UPDATE {i} failed: {err}"))?;
+                conn.commit()
+                    .await
+                    .map_err(|err| format!("COMMIT after UPDATE {i} failed: {err}"))?;
+            }
+            for i in 0..400 {
+                conn.execute(
+                    &format!("COMMENT ON TABLE kdb674_cursor_cleanup IS 'c{i}'"),
+                    &[],
+                )
+                .await
+                .map_err(|err| format!("COMMENT {i} failed: {err}"))?;
+            }
+            Ok::<_, String>(())
+        }
+        .await;
+        let cleanup = conn.execute("DROP TABLE kdb674_cursor_cleanup PURGE", &[]).await;
+        workload.expect("Distinct DML and DDL must not exhaust cursors");
+        cleanup.expect("Failed to drop scratch table");
+        conn.close().await.expect("Failed to close");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Oracle database"]
+    async fn test_dropping_unfetched_results_without_a_cache_closes_their_cursors() {
+        let conn = connect_with_cache(0).await.expect("Failed to connect");
+        let sql = "SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= 105 ORDER BY LEVEL";
+
+        // The first result must survive interleaved statements while the
+        // remaining cursors are discarded just after prefetch.
+        let first = conn.query(sql, &[]).await.expect("Failed to open cursor");
+        for i in 0..700 {
+            let abandoned = conn.query(sql, &[]).await
+                .unwrap_or_else(|err| panic!("Query {i} failed: {err}"));
+            assert!(abandoned.has_more_rows);
+        }
+        let last = conn.fetch_more(&first, 100).await.expect("Failed to fetch remaining rows");
+        assert_eq!(first.row_count() + last.row_count(), 105);
+        assert!(!last.has_more_rows);
+        conn.close().await.expect("Failed to close");
     }
 
     /// Test that statement caching works - same SQL should reuse cursor
