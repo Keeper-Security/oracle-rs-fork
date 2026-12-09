@@ -4014,18 +4014,23 @@ mod statement_cache_tests {
         Connection::connect_with_config(config).await
     }
 
-    /// Server cursors this session holds open. Needs SELECT on v$open_cursor.
-    async fn open_cursor_count(conn: &Connection) -> i64 {
+    /// Server cursors this session holds open, leaving out the closed ones
+    /// Oracle keeps in its session cursor cache (`... CACHED` rows, up to
+    /// `session_cached_cursors`, 50 by default). Needs SELECT on v$open_cursor.
+    async fn open_cursor_count(conn: &Connection) -> u64 {
         let result = conn
             .query(
-                "SELECT COUNT(*) FROM v$open_cursor WHERE sid = SYS_CONTEXT('USERENV', 'SID')",
+                "SELECT COUNT(*) FROM v$open_cursor \
+                 WHERE sid = SYS_CONTEXT('USERENV', 'SID') AND cursor_type LIKE 'OPEN%'",
                 &[],
             )
             .await
             .expect("reading v$open_cursor (grant SELECT on v_$open_cursor to the test user)");
+        // COUNT(*) comes back as a string, like the other counts in this file.
         result
             .first()
-            .and_then(|row| row.get_i64(0))
+            .and_then(|row| row.get_string(0))
+            .and_then(|count| count.parse().ok())
             .expect("COUNT(*) row")
     }
 
@@ -4043,8 +4048,8 @@ mod statement_cache_tests {
             assert_eq!(rows.row_count(), 1, "SELECT {i}");
         }
         // "No error" alone passes on a server with open_cursors >= 700. A
-        // leak keeps all 700 cursors open; closing them leaves the count
-        // near where it started (Oracle's own session cursor cache aside).
+        // leak keeps all 700 cursors open; closing them leaves the count of
+        // open cursors near where it started.
         let after = open_cursor_count(&conn).await;
         assert!(
             after <= before + 20,
