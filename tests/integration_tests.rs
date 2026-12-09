@@ -4014,10 +4014,26 @@ mod statement_cache_tests {
         Connection::connect_with_config(config).await
     }
 
+    /// Server cursors this session holds open. Needs SELECT on v$open_cursor.
+    async fn open_cursor_count(conn: &Connection) -> i64 {
+        let result = conn
+            .query(
+                "SELECT COUNT(*) FROM v$open_cursor WHERE sid = SYS_CONTEXT('USERENV', 'SID')",
+                &[],
+            )
+            .await
+            .expect("reading v$open_cursor (grant SELECT on v_$open_cursor to the test user)");
+        result
+            .first()
+            .and_then(|row| row.get_i64(0))
+            .expect("COUNT(*) row")
+    }
+
     #[tokio::test]
     #[ignore = "requires Oracle database"]
     async fn test_distinct_statements_do_not_exhaust_cursors() {
         let conn = connect_with_cache(20).await.expect("Failed to connect");
+        let before = open_cursor_count(&conn).await;
 
         for i in 0..700 {
             let rows = conn
@@ -4026,6 +4042,14 @@ mod statement_cache_tests {
                 .unwrap_or_else(|err| panic!("SELECT {i} failed: {err}"));
             assert_eq!(rows.row_count(), 1, "SELECT {i}");
         }
+        // "No error" alone passes on a server with open_cursors >= 700. A
+        // leak keeps all 700 cursors open; closing them leaves the count
+        // near where it started (Oracle's own session cursor cache aside).
+        let after = open_cursor_count(&conn).await;
+        assert!(
+            after <= before + 20,
+            "open cursors went from {before} to {after}"
+        );
 
         conn.execute("CREATE TABLE kdb674_cursor_cleanup (id NUMBER)", &[])
             .await

@@ -438,7 +438,8 @@ impl ConnectionInner {
         write_message(&mut buf, &self.capabilities, Self::next_sequence_number(&mut sequence))?;
 
         // Keep IDs queued if encoding fails. Do not replay an encoded close if
-        // the socket write fails: the server may already have reused the IDs.
+        // the socket write fails: the server may already have reused the IDs,
+        // and a failed write leaves the session dead, so nothing leaks past it.
         if count != 0 {
             self.cursor_closes.pending().drain(..count);
         }
@@ -2210,6 +2211,9 @@ impl Connection {
         params: &[Value],
     ) -> Result<QueryResult> {
         let prefetch_rows = 100;
+        // The ID is filled in once the response is parsed. If the caller drops
+        // this future before then (e.g. a timeout), nothing is queued, but the
+        // connection is already out of sync with the server at that point.
         let mut cursor = inner.cursor_closes.close_on_drop(0);
         let result = async {
             let mut execute = ExecuteMessage::new(statement, ExecuteOptions::for_query(prefetch_rows));
@@ -3474,103 +3478,6 @@ impl Connection {
         Ok(Value::Lob(LobValue::Empty))
     }
 
-    /// Parse error info message and extract cursor_id
-    /// Format per Python's _process_error_info in base.pyx
-    fn parse_error_info(&self, buf: &mut ReadBuffer) -> Result<(u32, Option<String>, u16)> {
-        // End of call status
-        let _call_status = buf.read_ub4()?;
-        // End to end seq#
-        buf.skip_ub2()?;
-        // Current row number
-        buf.skip_ub4()?;
-        // Error number (short form)
-        buf.skip_ub2()?;
-        // Array elem error
-        buf.skip_ub2()?;
-        // Array elem error
-        buf.skip_ub2()?;
-        // Cursor ID
-        let cursor_id = buf.read_ub2()?;
-        // Error position
-        let _error_pos = buf.read_sb2()?;
-        // SQL type (19c and earlier)
-        buf.skip_ub1()?;
-        // Fatal?
-        buf.skip_ub1()?;
-        // Flags
-        buf.skip_ub1()?;
-        // User cursor options
-        buf.skip_ub1()?;
-        // UPI parameter
-        buf.skip_ub1()?;
-        // Flags (second)
-        buf.skip_ub1()?;
-        // Rowid (rba, partition_id, skip 1, block_num, slot_num)
-        buf.skip_ub4()?; // rba
-        buf.skip_ub2()?; // partition_id
-        buf.skip_ub1()?; // skip
-        buf.skip_ub4()?; // block_num
-        buf.skip_ub2()?; // slot_num
-        // OS error
-        buf.skip_ub4()?;
-        // Statement number
-        buf.skip_ub1()?;
-        // Call number
-        buf.skip_ub1()?;
-        // Padding
-        buf.skip_ub2()?;
-        // Success iters
-        buf.skip_ub4()?;
-        // oerrdd (logical rowid)
-        let oerrdd_len = buf.read_ub4()?;
-        if oerrdd_len > 0 {
-            buf.skip_raw_bytes_chunked()?;
-        }
-
-        // Batch error codes array
-        let num_batch_errors = buf.read_ub2()?;
-        if num_batch_errors > 0 {
-            buf.skip_ub1()?;  // first byte
-            for _ in 0..num_batch_errors {
-                buf.skip_ub2()?;  // error code
-            }
-        }
-
-        // Batch error row offset array
-        let num_offsets = buf.read_ub4()?;
-        if num_offsets > 0 {
-            buf.skip_ub1()?;  // first byte
-            for _ in 0..num_offsets {
-                buf.skip_ub4()?;  // offset
-            }
-        }
-
-        // Batch error messages array
-        let num_batch_msgs = buf.read_ub2()?;
-        if num_batch_msgs > 0 {
-            buf.skip_ub1()?;  // packed size
-            for _ in 0..num_batch_msgs {
-                buf.skip_ub2()?;  // chunk length
-                buf.read_string_with_length()?;  // message
-                buf.skip(2)?;  // end marker
-            }
-        }
-
-        // Extended error number (UB4)
-        let error_code = buf.read_ub4()?;
-        // Row count (UB8)
-        let _row_count = buf.read_ub8()?;
-
-        // Error message
-        let error_msg = if error_code != 0 {
-            buf.read_string_with_length()?.map(|s| s.trim().to_string())
-        } else {
-            None
-        };
-
-        Ok((error_code, error_msg, cursor_id))
-    }
-
     /// The first message after a marker reset describes the interrupted call.
     fn parse_marker_error(&self, payload: &[u8], ttc_field_version: u8, cursor_id: &mut u16) -> Error {
         let [_, _, msg_type, body @ ..] = payload else {
@@ -4203,12 +4110,16 @@ impl Connection {
             let payload = &error_response[PACKET_HEADER_SIZE..];
             let mut buf = crate::buffer::ReadBuffer::from_slice(payload);
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
         // Parse the amount response (chunk size is returned as amount)
-        self.parse_lob_amount_response(&response[PACKET_HEADER_SIZE..], locator)
-            .map(|v| v as u32)
+        self.parse_lob_amount_response(
+            &response[PACKET_HEADER_SIZE..],
+            locator,
+            inner.capabilities.ttc_field_version,
+        )
+        .map(|v| v as u32)
     }
 
     /// Internal LOB read implementation
@@ -4237,16 +4148,21 @@ impl Connection {
             let mut buf = crate::buffer::ReadBuffer::from_slice(payload);
             // Skip data flags
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
         // Parse LOB data response
         let payload = &response[PACKET_HEADER_SIZE..];
-        self.parse_lob_read_response(payload, locator)
+        self.parse_lob_read_response(payload, locator, inner.capabilities.ttc_field_version)
     }
 
     /// Parse LOB read response
-    fn parse_lob_read_response(&self, payload: &[u8], locator: &LobLocator) -> Result<LobData> {
+    fn parse_lob_read_response(
+        &self,
+        payload: &[u8],
+        locator: &LobLocator,
+        ttc_field_version: u8,
+    ) -> Result<LobData> {
         use crate::buffer::ReadBuffer;
 
         let mut buf = ReadBuffer::from_slice(payload);
@@ -4281,7 +4197,9 @@ impl Connection {
                 // Error/Status message (4) - code 0 means success
                 x if x == MessageType::Error as u8 => {
                     // Parse error info - code 0 means success
-                    if let Ok((code, msg, _)) = self.parse_error_info(&mut buf) {
+                    if let Ok((code, msg, _, _)) =
+                        self.parse_error_info_with_rowcount(&mut buf, ttc_field_version)
+                    {
                         if code != 0 {
                             let message = msg.unwrap_or_else(|| "LOB error".to_string());
                             return Err(Error::OracleError { code, message });
@@ -4379,11 +4297,15 @@ impl Connection {
             let payload = &error_response[PACKET_HEADER_SIZE..];
             let mut buf = crate::buffer::ReadBuffer::from_slice(payload);
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
         // Parse response to check for errors
-        self.parse_lob_simple_response(&response[PACKET_HEADER_SIZE..], locator)
+        self.parse_lob_simple_response(
+            &response[PACKET_HEADER_SIZE..],
+            locator,
+            inner.capabilities.ttc_field_version,
+        )
     }
 
     /// Write string data to a CLOB
@@ -4431,11 +4353,15 @@ impl Connection {
             let payload = &error_response[PACKET_HEADER_SIZE..];
             let mut buf = crate::buffer::ReadBuffer::from_slice(payload);
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
         // Parse response to get the length
-        self.parse_lob_amount_response(&response[PACKET_HEADER_SIZE..], locator)
+        self.parse_lob_amount_response(
+            &response[PACKET_HEADER_SIZE..],
+            locator,
+            inner.capabilities.ttc_field_version,
+        )
     }
 
     /// Trim a LOB to a specified length
@@ -4464,11 +4390,15 @@ impl Connection {
             let payload = &error_response[PACKET_HEADER_SIZE..];
             let mut buf = crate::buffer::ReadBuffer::from_slice(payload);
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
         // Parse response to check for errors
-        self.parse_lob_simple_response(&response[PACKET_HEADER_SIZE..], locator)
+        self.parse_lob_simple_response(
+            &response[PACKET_HEADER_SIZE..],
+            locator,
+            inner.capabilities.ttc_field_version,
+        )
     }
 
     /// Create a temporary LOB on the server
@@ -4524,7 +4454,7 @@ impl Connection {
             let payload = &error_response[PACKET_HEADER_SIZE..];
             let mut buf = ReadBuffer::from_slice(payload);
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
         // Parse response to extract the locator
@@ -4550,7 +4480,10 @@ impl Connection {
 
                 // Error/Status message (4) - code 0 means success
                 x if x == MessageType::Error as u8 => {
-                    if let Ok((code, msg, _)) = self.parse_error_info(&mut buf) {
+                    if let Ok((code, msg, _, _)) = self.parse_error_info_with_rowcount(
+                        &mut buf,
+                        inner.capabilities.ttc_field_version,
+                    ) {
                         if code != 0 {
                             let message = msg.unwrap_or_else(|| "CREATE_TEMP LOB error".to_string());
                             return Err(Error::OracleError { code, message });
@@ -4611,10 +4544,18 @@ impl Connection {
             let payload = &error_response[PACKET_HEADER_SIZE..];
             let mut buf = crate::buffer::ReadBuffer::from_slice(payload);
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
-        self.parse_lob_bool_response(&response[PACKET_HEADER_SIZE..], locator)
+        self.parse_lob_bool_response(
+
+            &response[PACKET_HEADER_SIZE..],
+
+            locator,
+
+            inner.capabilities.ttc_field_version,
+
+        )
     }
 
     /// Open a BFILE for reading
@@ -4642,10 +4583,18 @@ impl Connection {
             let payload = &error_response[PACKET_HEADER_SIZE..];
             let mut buf = crate::buffer::ReadBuffer::from_slice(payload);
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
-        self.parse_lob_simple_response(&response[PACKET_HEADER_SIZE..], locator)
+        self.parse_lob_simple_response(
+
+            &response[PACKET_HEADER_SIZE..],
+
+            locator,
+
+            inner.capabilities.ttc_field_version,
+
+        )
     }
 
     /// Close a BFILE after reading
@@ -4671,10 +4620,18 @@ impl Connection {
             let payload = &error_response[PACKET_HEADER_SIZE..];
             let mut buf = crate::buffer::ReadBuffer::from_slice(payload);
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
-        self.parse_lob_simple_response(&response[PACKET_HEADER_SIZE..], locator)
+        self.parse_lob_simple_response(
+
+            &response[PACKET_HEADER_SIZE..],
+
+            locator,
+
+            inner.capabilities.ttc_field_version,
+
+        )
     }
 
     /// Check if a BFILE is currently open
@@ -4700,10 +4657,18 @@ impl Connection {
             let payload = &error_response[PACKET_HEADER_SIZE..];
             let mut buf = crate::buffer::ReadBuffer::from_slice(payload);
             buf.skip(2)?;
-            return self.parse_lob_error(&mut buf);
+            return self.parse_lob_error(&mut buf, inner.capabilities.ttc_field_version);
         }
 
-        self.parse_lob_bool_response(&response[PACKET_HEADER_SIZE..], locator)
+        self.parse_lob_bool_response(
+
+            &response[PACKET_HEADER_SIZE..],
+
+            locator,
+
+            inner.capabilities.ttc_field_version,
+
+        )
     }
 
     /// Read BFILE data
@@ -4735,7 +4700,12 @@ impl Connection {
     }
 
     /// Parse a LOB operation response that returns a boolean (file_exists, is_open)
-    fn parse_lob_bool_response(&self, payload: &[u8], locator: &LobLocator) -> Result<bool> {
+    fn parse_lob_bool_response(
+        &self,
+        payload: &[u8],
+        locator: &LobLocator,
+        ttc_field_version: u8,
+    ) -> Result<bool> {
         use crate::buffer::ReadBuffer;
 
         let mut buf = ReadBuffer::from_slice(payload);
@@ -4758,7 +4728,9 @@ impl Connection {
 
                 // Error/Status message (4) - code 0 means success
                 x if x == MessageType::Error as u8 => {
-                    if let Ok((code, msg, _)) = self.parse_error_info(&mut buf) {
+                    if let Ok((code, msg, _, _)) =
+                        self.parse_error_info_with_rowcount(&mut buf, ttc_field_version)
+                    {
                         if code != 0 {
                             let message = msg.unwrap_or_else(|| "LOB error".to_string());
                             return Err(Error::OracleError { code, message });
@@ -4779,7 +4751,12 @@ impl Connection {
     }
 
     /// Parse a simple LOB operation response (write, trim)
-    fn parse_lob_simple_response(&self, payload: &[u8], locator: &LobLocator) -> Result<()> {
+    fn parse_lob_simple_response(
+        &self,
+        payload: &[u8],
+        locator: &LobLocator,
+        ttc_field_version: u8,
+    ) -> Result<()> {
         use crate::buffer::ReadBuffer;
 
         let mut buf = ReadBuffer::from_slice(payload);
@@ -4799,7 +4776,9 @@ impl Connection {
 
                 // Error/Status message (4) - code 0 means success
                 x if x == MessageType::Error as u8 => {
-                    if let Ok((code, msg, _)) = self.parse_error_info(&mut buf) {
+                    if let Ok((code, msg, _, _)) =
+                        self.parse_error_info_with_rowcount(&mut buf, ttc_field_version)
+                    {
                         if code != 0 {
                             let message = msg.unwrap_or_else(|| "LOB error".to_string());
                             return Err(Error::OracleError { code, message });
@@ -4820,7 +4799,12 @@ impl Connection {
     }
 
     /// Parse a LOB operation response that returns an amount (get_length, get_chunk_size)
-    fn parse_lob_amount_response(&self, payload: &[u8], locator: &LobLocator) -> Result<u64> {
+    fn parse_lob_amount_response(
+        &self,
+        payload: &[u8],
+        locator: &LobLocator,
+        ttc_field_version: u8,
+    ) -> Result<u64> {
         use crate::buffer::ReadBuffer;
 
         let mut buf = ReadBuffer::from_slice(payload);
@@ -4841,7 +4825,9 @@ impl Connection {
 
                 // Error/Status message (4) - code 0 means success
                 x if x == MessageType::Error as u8 => {
-                    if let Ok((code, msg, _)) = self.parse_error_info(&mut buf) {
+                    if let Ok((code, msg, _, _)) =
+                        self.parse_error_info_with_rowcount(&mut buf, ttc_field_version)
+                    {
                         if code != 0 {
                             let message = msg.unwrap_or_else(|| "LOB error".to_string());
                             return Err(Error::OracleError { code, message });
@@ -4864,9 +4850,15 @@ impl Connection {
     /// Parse the error that follows a MARKER reset on a LOB operation. `buf`
     /// starts after the data flags, at the message type. Passing that byte
     /// to the error-info parser hid Oracle errors such as ORA-22285.
-    fn parse_lob_error<T>(&self, buf: &mut crate::buffer::ReadBuffer) -> Result<T> {
+    fn parse_lob_error<T>(
+        &self,
+        buf: &mut crate::buffer::ReadBuffer,
+        ttc_field_version: u8,
+    ) -> Result<T> {
         if buf.read_u8().ok() == Some(MessageType::Error as u8) {
-            if let Ok((code, msg, _)) = self.parse_error_info(buf) {
+            if let Ok((code, msg, _, _)) =
+                self.parse_error_info_with_rowcount(buf, ttc_field_version)
+            {
                 let message = msg.unwrap_or_else(|| "Unknown LOB error".to_string());
                 return Err(Error::OracleError { code, message });
             }
@@ -5035,7 +5027,10 @@ impl Connection {
                                             let mut buf = ReadBuffer::from_slice(payload);
                                             buf.skip(2)?; // data flags
                                             buf.skip(1)?; // msg_type
-                                            let (error_code, error_msg, _) = self.parse_error_info(&mut buf)?;
+                                            let (error_code, error_msg, _, _) = self.parse_error_info_with_rowcount(
+                                                &mut buf,
+                                                inner.capabilities.ttc_field_version,
+                                            )?;
                                             if error_code != 0 {
                                                 return Err(Error::OracleError {
                                                     code: error_code,
@@ -5093,7 +5088,10 @@ impl Connection {
                     let mut buf = ReadBuffer::from_slice(payload);
                     buf.skip(2)?; // data flags
                     buf.skip(1)?; // msg_type
-                    let (error_code, error_msg, _) = self.parse_error_info(&mut buf)?;
+                    let (error_code, error_msg, _, _) = self.parse_error_info_with_rowcount(
+                        &mut buf,
+                        inner.capabilities.ttc_field_version,
+                    )?;
                     if error_code != 0 {
                         return Err(Error::OracleError {
                             code: error_code,
@@ -5277,7 +5275,9 @@ mod tests {
             buf.write_ub4(error_code).unwrap();
             buf.write_ub8(0).unwrap(); // row count
             if extended_fields {
-                buf.write_ub4(0).unwrap(); // sql type (20c+)
+                // A real 20c+ server sends the statement type here (3 for a
+                // query), so a parser that doesn't skip it reads "\u{3}".
+                buf.write_ub4(3).unwrap(); // sql type (20c+)
                 buf.write_ub4(0).unwrap(); // server checksum
             }
             if error_code != 0 {
@@ -5287,16 +5287,185 @@ mod tests {
         }
     }
 
+    const ORA_942: &str = "ORA-00942: table or view does not exist";
+
     #[test]
-    fn lob_error_after_marker_reset_preserves_oracle_code() {
+    fn lob_errors_keep_the_oracle_message_across_ttc_versions() {
         let conn = offline_connection();
-        let payload = Response::new().end(22285);
-        let mut buf = ReadBuffer::from_slice(&payload[2..]); // skip data flags
-        let err = conn.parse_lob_error::<()>(&mut buf).unwrap_err();
-        assert!(
-            matches!(err, Error::OracleError { code: 22285, .. }),
-            "{err:?}"
+        for (field_version, extended_fields) in [(13, false), (14, true)] {
+            let payload = Response::new().end_with_message(942, extended_fields, Some(ORA_942));
+            let mut buf = ReadBuffer::from_slice(&payload[2..]); // skip data flags
+            let err = conn
+                .parse_lob_error::<()>(&mut buf, field_version)
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::OracleError { code: 942, message } if message == ORA_942),
+                "TTC {field_version}: {err:?}"
+            );
+
+            let locator = LobLocator::new(Bytes::new(), 0, 0, OracleType::Clob, 1);
+            let err = conn
+                .parse_lob_simple_response(&payload, &locator, field_version)
+                .unwrap_err();
+            assert!(
+                matches!(&err, Error::OracleError { code: 942, message } if message == ORA_942),
+                "TTC {field_version}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_errors_keep_the_oracle_message_across_ttc_versions() {
+        let conn = offline_connection();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut inner = conn.inner.lock().await;
+        inner.stream = Some(OracleStream::Plain(stream));
+
+        for (field_version, extended_fields) in [(13, false), (14, true)] {
+            inner.capabilities.ttc_field_version = field_version;
+            let payload = Response::new().end_with_message(942, extended_fields, Some(ORA_942));
+            let header = PacketHeader::new(
+                PacketType::Data,
+                (PACKET_HEADER_SIZE + payload.len()) as u32,
+            );
+            peer.write_all(&header.to_bytes(false).unwrap())
+                .await
+                .unwrap();
+            peer.write_all(&payload).await.unwrap();
+
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(1),
+                conn.send_simple_function_inner(&mut inner, FunctionCode::Commit),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(
+                matches!(&err, Error::OracleError { code: 942, message } if message == ORA_942),
+                "TTC {field_version}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn out_bind_values_skip_the_signed_length_after_each_value() {
+        let conn = offline_connection();
+        let mut buf = WriteBuffer::new();
+        for value in ["ab", "cde"] {
+            buf.write_bytes_with_length(Some(value.as_bytes())).unwrap();
+            buf.write_ub4(value.len() as u32).unwrap(); // signed actual length
+        }
+        buf.write_u8(MessageType::EndOfResponse as u8).unwrap();
+        let mut read = ReadBuffer::from_slice(buf.as_slice());
+        let row = conn
+            .parse_out_bind_row(
+                &mut read,
+                &varchar_columns(&["A", "B"]),
+                &Capabilities::default(),
+            )
+            .unwrap();
+        assert_eq!(strings(&row), ["ab", "cde"]);
+        assert_eq!(read.read_u8().unwrap(), MessageType::EndOfResponse as u8);
+    }
+
+    /// A PL/SQL response whose only OUT value is a REF CURSOR with `cursor_id`.
+    fn plsql_cursor_response(cursor_id: u16) -> Vec<u8> {
+        let mut response = Response::new();
+        let buf = &mut response.0;
+        buf.write_u8(MessageType::IoVector as u8).unwrap();
+        buf.write_u8(0).unwrap(); // flag
+        buf.write_ub2(1).unwrap(); // num requests
+        buf.write_ub4(0).unwrap(); // num iters
+        buf.write_ub4(0).unwrap(); // num iters this time
+        buf.write_ub2(0).unwrap(); // uac buffer length
+        buf.write_ub2(0).unwrap(); // bit vector
+        buf.write_ub4(0).unwrap(); // rowid
+        buf.write_u8(BindDirection::InputOutput as u8).unwrap();
+        let mut response = response.row_header(None);
+        let buf = &mut response.0;
+        buf.write_u8(MessageType::RowData as u8).unwrap();
+        buf.write_u8(1).unwrap(); // cursor length indicator
+        buf.write_ub4(0).unwrap(); // describe: max row size
+        buf.write_ub4(0).unwrap(); // describe: no columns
+        buf.write_ub2(cursor_id).unwrap();
+        buf.write_ub4(4).unwrap(); // signed actual length
+        response.end_with_message(0, true, None)
+    }
+
+    fn in_out_cursor(cursor_id: u16, lease: Option<Arc<CursorLease>>) -> BindParam {
+        let mut cursor = crate::types::RefCursor::new(cursor_id, Vec::new());
+        cursor.cursor_lease = lease;
+        BindParam::input_output(Value::Cursor(cursor), 0)
+    }
+
+    fn returned_lease(result: &PlsqlResult) -> Arc<CursorLease> {
+        match &result.out_values[..] {
+            [Value::Cursor(cursor)] => cursor
+                .cursor_lease
+                .clone()
+                .expect("returned cursor has a lease"),
+            other => panic!("expected one cursor OUT value, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_in_out_cursor_echoed_back_reuses_its_lease() {
+        let conn = offline_connection();
+        let queue = Arc::new(CursorCloseQueue::default());
+        let input_lease = queue.lease(300).unwrap();
+        let params = [in_out_cursor(300, Some(input_lease.clone()))];
+
+        let result = conn
+            .parse_plsql_response(
+                &plsql_cursor_response(300),
+                &Capabilities::default(),
+                &params,
+                &queue,
+            )
+            .unwrap();
+        assert!(Arc::ptr_eq(&returned_lease(&result), &input_lease));
+        assert_eq!(
+            *queue.pending(),
+            [7],
+            "only the PL/SQL statement cursor is closed"
         );
+
+        drop((result, params, input_lease));
+        assert_eq!(
+            *queue.pending(),
+            [7, 300],
+            "the echoed cursor is closed once"
+        );
+    }
+
+    #[test]
+    fn an_in_out_cursor_leased_by_another_connection_gets_a_new_lease() {
+        let conn = offline_connection();
+        let queue = Arc::new(CursorCloseQueue::default());
+        let other = Arc::new(CursorCloseQueue::default());
+        let foreign_lease = other.lease(300).unwrap();
+        let params = [in_out_cursor(300, Some(foreign_lease.clone()))];
+
+        let result = conn
+            .parse_plsql_response(
+                &plsql_cursor_response(300),
+                &Capabilities::default(),
+                &params,
+                &queue,
+            )
+            .unwrap();
+        let lease = returned_lease(&result);
+        assert!(
+            lease.matches(300, &queue),
+            "lease is on this connection's queue"
+        );
+        assert!(!Arc::ptr_eq(&lease, &foreign_lease));
     }
 
     #[tokio::test]

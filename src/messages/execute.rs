@@ -1177,6 +1177,26 @@ mod tests {
     }
 
     #[test]
+    fn ref_cursor_binds_advertise_the_width_of_the_cursor_id() {
+        let stmt = Statement::new("BEGIN :c := :c; END;");
+        let msg = ExecuteMessage::new(&stmt, ExecuteOptions::for_plsql());
+        // New cursor; a one-byte ID (same bytes as before KDB-674); a two-byte
+        // ID, where python-oracledb's 01 01 02 hi lo makes Oracle XE wait.
+        let cases: [(u16, &[u8]); 3] = [
+            (0, &[1, 0]),
+            (255, &[1, 1, 1, 255]),
+            (259, &[1, 2, 2, 1, 3]),
+        ];
+        for (cursor_id, expected) in cases {
+            let mut buf = WriteBuffer::new();
+            let cursor = crate::types::RefCursor::new(cursor_id, Vec::new());
+            msg.write_bind_value(&mut buf, &Value::Cursor(cursor))
+                .unwrap();
+            assert_eq!(buf.as_slice(), expected, "cursor {cursor_id}");
+        }
+    }
+
+    #[test]
     fn test_describe_only_options() {
         let stmt = Statement::new("SELECT * FROM dual");
         let opts = ExecuteOptions::describe_only();
