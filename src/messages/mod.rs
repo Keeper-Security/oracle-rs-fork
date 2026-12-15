@@ -16,6 +16,7 @@ mod refuse;
 
 pub use accept::AcceptMessage;
 pub use auth::{AuthMessage, AuthPhase, SessionData};
+pub(crate) use auth::skip_warning_body;
 pub use connect::ConnectMessage;
 pub use data_types::{DataTypesMessage, DATA_TYPES};
 pub use describe::parse_describe_info;

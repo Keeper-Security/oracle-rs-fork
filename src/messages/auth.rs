@@ -121,6 +121,21 @@ pub struct AuthMessage {
     proxy_inject: bool,
 }
 
+/// Consume the body of a WARNING (message type 15) after its type byte.
+///
+/// Layout: UB2 error/warning number, UB2 message length, UB2 flags, then the
+/// message text when a number and length are present. Ported from
+/// python-oracledb `_process_warning_info`.
+pub(crate) fn skip_warning_body(buf: &mut ReadBuffer) -> Result<()> {
+    let error_num = buf.read_ub2()?;
+    let msg_present = buf.read_ub2()?;
+    buf.skip_ub2()?; // flags
+    if error_num != 0 && msg_present > 0 {
+        let _ = buf.read_bytes_with_length()?; // message text
+    }
+    Ok(())
+}
+
 /// Authentication phase
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthPhase {
@@ -445,8 +460,16 @@ impl AuthMessage {
         // Skip data flags
         buf.skip(2)?;
 
-        // Read message type
-        let msg_type = buf.read_u8()?;
+        // Read message type. The server may put one or more WARNING messages
+        // ahead of the return parameters (for example ORA-28002, "the password
+        // will expire within N days", while the account is in its grace
+        // period). Skip them exactly, as python-oracledb does, so the
+        // parameter block that follows is parsed from the right offset.
+        let mut msg_type = buf.read_u8()?;
+        while msg_type == MessageType::Warning as u8 {
+            skip_warning_body(&mut buf)?;
+            msg_type = buf.read_u8()?;
+        }
         if msg_type == MessageType::Error as u8 {
             return Err(Error::AuthenticationFailed("Server returned error".to_string()));
         }
@@ -842,6 +865,83 @@ mod tests {
         // keeper-pam proxy compatibility test can consume a real sample.
         let ttc = &packet[PACKET_HEADER_SIZE + 2..];
         println!("FORK_PHASE2_TTC_HEX={}", hex::encode(ttc));
+    }
+
+    /// Encode `n` as a UB2 (length byte, then the value big-endian).
+    fn ub2(n: u16) -> Vec<u8> {
+        match n {
+            0 => vec![0x00],
+            1..=0xff => vec![0x01, n as u8],
+            _ => vec![0x02, (n >> 8) as u8, n as u8],
+        }
+    }
+
+    /// Build a phase-one style AUTH response payload: data flags, any leading
+    /// WARNING messages (error number, text), then a PARAMETER message with
+    /// two pairs.
+    fn auth_response_payload(warnings: &[(u16, &str)]) -> Vec<u8> {
+        let mut p = vec![0x00, 0x00]; // data flags
+        for (number, text) in warnings {
+            p.push(MessageType::Warning as u8);
+            p.extend(ub2(*number)); // error/warning number
+            p.extend(ub2(text.len() as u16)); // message length
+            p.extend(ub2(4)); // flags
+            p.push(text.len() as u8); // text, length-prefixed
+            p.extend_from_slice(text.as_bytes());
+        }
+        p.push(MessageType::Parameter as u8);
+        p.extend(ub2(2)); // 2 pairs
+        for (k, v) in [("AUTH_SESSKEY", "ABCD1234"), ("AUTH_VERSION_NO", "352518144")] {
+            for s in [k, v] {
+                p.extend_from_slice(&[0x01, s.len() as u8, s.len() as u8]);
+                p.extend_from_slice(s.as_bytes());
+            }
+            p.push(0x00); // UB4 flags
+        }
+        p
+    }
+
+    fn parse_auth_response(payload: &[u8]) -> Result<AuthMessage> {
+        let mut msg = AuthMessage::new("USER", b"x", "DB");
+        msg.set_proxy_inject(true);
+        msg.phase = AuthPhase::Two;
+        msg.parse_response(payload)?;
+        Ok(msg)
+    }
+
+    #[test]
+    fn test_parse_response_skips_leading_warning() {
+        // ORA-28002 (password in its expiry grace period) arrives as a WARNING
+        // message ahead of the parameters; it must not shift the parse.
+        let warning = (28002, "ORA-28002: the password will expire within 7 days
+");
+        let msg = parse_auth_response(&auth_response_payload(&[warning])).unwrap();
+        assert!(msg.is_complete());
+        assert_eq!(msg.session_data.auth_sesskey.as_deref(), Some("ABCD1234"));
+    }
+
+    #[test]
+    fn test_parse_response_skips_any_and_multiple_warnings() {
+        // The skip is not tied to ORA-28002: any warning number, and several
+        // warnings in a row, must leave the parameters parseable.
+        let warnings = [
+            (28011, "ORA-28011: the account will expire soon; change your password now
+"),
+            (24344, "ORA-24344: success with compilation error
+"),
+            (28002, "ORA-28002: the password will expire within 7 days
+"),
+        ];
+        let msg = parse_auth_response(&auth_response_payload(&warnings)).unwrap();
+        assert!(msg.is_complete());
+        assert_eq!(msg.session_data.auth_sesskey.as_deref(), Some("ABCD1234"));
+    }
+
+    #[test]
+    fn test_parse_response_without_warning_still_parses() {
+        let msg = parse_auth_response(&auth_response_payload(&[])).unwrap();
+        assert!(msg.is_complete());
+        assert_eq!(msg.session_data.auth_sesskey.as_deref(), Some("ABCD1234"));
     }
 
     #[test]

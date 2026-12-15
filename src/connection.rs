@@ -3064,13 +3064,7 @@ impl Connection {
     /// the following terminator parses correctly. Ported from python-oracledb
     /// `_process_warning_info`.
     fn skip_warning(&self, buf: &mut ReadBuffer) -> Result<()> {
-        let error_num = buf.read_ub2()?; // error/warning number
-        let msg_present = buf.read_ub2()?; // length of message (indicator)
-        buf.skip_ub2()?; // flags
-        if error_num != 0 && msg_present > 0 {
-            let _ = buf.read_bytes_with_length()?; // message text
-        }
-        Ok(())
+        crate::messages::skip_warning_body(buf)
     }
 
     /// Parse PL/SQL OUT bind values, each followed by its signed actual length.
